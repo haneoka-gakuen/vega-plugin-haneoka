@@ -51,9 +51,11 @@ export function projectHaneokaTranscript(payload: RecordValue): readonly Haneoka
       [asset.assetName, asset.resourceRef, asset.id].filter(Boolean).map((key) => [String(key), asset] as const),
     ),
   );
-  const entries: HaneokaTranscriptEntry[] = [];
+  const entries: (HaneokaTranscriptEntry | undefined)[] = [];
   const visibleStills = new Set<string>();
   let conversation = "";
+  let visibleMemory = "";
+  const pending = new Map<string, number[]>();
   const resolve = (
     command: RecordValue,
     field: string,
@@ -84,7 +86,17 @@ export function projectHaneokaTranscript(payload: RecordValue): readonly Haneoka
     const add = (
       kind: HaneokaTranscriptEntry["kind"],
       media: Pick<HaneokaTranscriptEntry, "source" | "mediaKind"> = {},
-    ) => entries.push({ id, commandIndex, kind, command, voices, ...media });
+    ) => {
+      entries.push({ id, commandIndex, kind, command, voices, ...media });
+      if (kind !== "message" && kind !== "stamp") return;
+      const params = Array.isArray(command.params) ? command.params : [];
+      const explicit = String(command.chatMemoryId || params[2] || "").trim();
+      const memory = explicit || visibleMemory || String(command.targetChatID || command.targetName || "").trim();
+      if (!memory || memory === visibleMemory) return;
+      const queue = pending.get(memory) ?? [];
+      queue.push(entries.length - 1);
+      pending.set(memory, queue);
+    };
     switch (opcode) {
       case CMD.Talk:
         if (hasText(command.text)) add("dialogue");
@@ -109,11 +121,23 @@ export function projectHaneokaTranscript(payload: RecordValue): readonly Haneoka
         const memory = String(
           command.chatMemoryId || params[2] || command.targetChatID || command.targetName || key,
         ).trim();
-        const identity = JSON.stringify([key, memory, Math.max(0, Math.trunc(Number(params[1]) || 0))]);
-        if (conversation === identity) conversation = "";
-        else {
+        const mode = Math.max(0, Math.trunc(Number(params[1]) || 0));
+        const identity = JSON.stringify([key, memory, command.targetChatID || 0, mode]);
+        if (conversation === identity) {
+          conversation = "";
+          visibleMemory = "";
+        } else {
           conversation = identity;
+          visibleMemory = mode === 1 ? "" : memory;
           add("conversation");
+          if (!visibleMemory) break;
+          // Vega can preload messages into several hidden phone conversations.
+          // Keep their source coordinates when the matching window becomes visible.
+          for (const index of pending.get(memory) ?? []) {
+            entries.push(entries[index]);
+            entries[index] = undefined;
+          }
+          pending.delete(memory);
         }
         break;
       }
@@ -155,5 +179,5 @@ export function projectHaneokaTranscript(payload: RecordValue): readonly Haneoka
     }
   };
   records(payload.commands).forEach((command, index) => append(command, index, `command/${index}`, 0));
-  return entries;
+  return entries.filter((entry) => entry !== undefined);
 }
